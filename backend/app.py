@@ -1,78 +1,157 @@
-"""API de usuarios - DiploDevOps (versión 1: sin base de datos).
+"""API de usuarios - DiploDevOps (versión 3: PostgreSQL).
 
-Los datos viven en memoria y se pierden al reiniciar el proceso.
-La clase UsuariosEnMemoria concentra todo el acceso a datos: cuando llegue
-PostgreSQL con docker-compose solo hay que reemplazarla por una versión que
-hable con la base, sin tocar las rutas.
+Los datos viven en PostgreSQL. La clase UsuariosPostgres concentra todo el
+acceso a datos, así que las rutas no saben cómo se persiste la información.
+
+La tabla se crea al arrancar y se siembra con tres usuarios solo si está vacía.
+El volumen padron-data de docker-compose conserva los datos aunque el
+contenedor se elimine y se vuelva a levantar.
 """
 import os
-from threading import Lock
+import time
+from contextlib import contextmanager
 
+import psycopg
 from flask import Flask, jsonify, request
 from flask_cors import CORS
+from psycopg.errors import UniqueViolation
+from psycopg.rows import dict_row
 
 app = Flask(__name__)
 CORS(app, origins=os.getenv("CORS_ORIGINS", "*").split(","))
+
+DATABASE_URL = os.getenv(
+    "DATABASE_URL", "postgresql://padron:padron@localhost:5432/padron"
+)
+DB_CONNECT_RETRIES = int(os.getenv("DB_CONNECT_RETRIES", "10"))
+DB_CONNECT_DELAY = float(os.getenv("DB_CONNECT_DELAY", "2"))
+
+TABLA = """
+CREATE TABLE IF NOT EXISTS usuarios (
+    id SERIAL PRIMARY KEY,
+    nombre VARCHAR(100) NOT NULL,
+    email VARCHAR(120) NOT NULL UNIQUE,
+    rol VARCHAR(50) NOT NULL DEFAULT 'Lector'
+)
+"""
+
+# Datos de ejemplo para ver la página con contenido desde el primer arranque.
+SEMILLA = [
+    ("Ana Beltrán", "ana.beltran@ejemplo.com", "Administrador"),
+    ("Martín Quiroga", "martin.quiroga@ejemplo.com", "Editor"),
+    ("Lucía Ferreyra", "lucia.ferreyra@ejemplo.com", "Lector"),
+]
 
 
 class EmailDuplicado(Exception):
     pass
 
 
-class UsuariosEnMemoria:
-    def __init__(self):
-        self._datos = {}
-        self._siguiente_id = 1
-        self._lock = Lock()
+class UsuariosPostgres:
+    def __init__(self, dsn):
+        self._dsn = dsn
+        self._crear_esquema()
+
+    @contextmanager
+    def _conexion(self):
+        with psycopg.connect(
+            self._dsn, row_factory=dict_row, connect_timeout=5
+        ) as conexion:
+            yield conexion
+
+    def _crear_esquema(self):
+        with self._conexion() as conexion, conexion.cursor() as cursor:
+            # Serializa la inicialización entre los workers de gunicorn: si dos
+            # arrancan a la vez, uno espera al otro antes de sembrar la tabla.
+            cursor.execute("SELECT pg_advisory_xact_lock(%s)", (7281,))
+            cursor.execute(TABLA)
+            cursor.execute("SELECT COUNT(*) AS total FROM usuarios")
+            if cursor.fetchone()["total"] == 0:
+                cursor.executemany(
+                    "INSERT INTO usuarios (nombre, email, rol) VALUES (%s, %s, %s)",
+                    SEMILLA,
+                )
 
     def listar(self, nombre=None):
-        with self._lock:
-            usuarios = [dict(u) for u in self._datos.values()]
+        consulta = "SELECT id, nombre, email, rol FROM usuarios"
+        parametros = ()
         if nombre:
-            termino = nombre.lower()
-            usuarios = [u for u in usuarios if termino in u["nombre"].lower()]
-        return sorted(usuarios, key=lambda u: u["nombre"].lower())
+            consulta += " WHERE nombre ILIKE %s"
+            parametros = (f"%{_escapar_like(nombre)}%",)
+        consulta += " ORDER BY lower(nombre)"
+        with self._conexion() as conexion, conexion.cursor() as cursor:
+            cursor.execute(consulta, parametros)
+            return cursor.fetchall()
 
     def obtener(self, usuario_id):
-        with self._lock:
-            usuario = self._datos.get(usuario_id)
-            return dict(usuario) if usuario else None
+        with self._conexion() as conexion, conexion.cursor() as cursor:
+            cursor.execute(
+                "SELECT id, nombre, email, rol FROM usuarios WHERE id = %s",
+                (usuario_id,),
+            )
+            return cursor.fetchone()
 
     def crear(self, datos):
-        with self._lock:
-            self._validar_email_unico(datos["email"])
-            usuario = {"id": self._siguiente_id, **datos}
-            self._datos[usuario["id"]] = usuario
-            self._siguiente_id += 1
-            return dict(usuario)
+        try:
+            with self._conexion() as conexion, conexion.cursor() as cursor:
+                cursor.execute(
+                    """
+                    INSERT INTO usuarios (nombre, email, rol)
+                    VALUES (%s, %s, %s)
+                    RETURNING id, nombre, email, rol
+                    """,
+                    (datos["nombre"], datos["email"], datos["rol"]),
+                )
+                return cursor.fetchone()
+        except UniqueViolation as exc:
+            raise EmailDuplicado() from exc
 
     def actualizar(self, usuario_id, datos):
-        with self._lock:
-            if usuario_id not in self._datos:
-                return None
-            self._validar_email_unico(datos["email"], excepto_id=usuario_id)
-            self._datos[usuario_id] = {"id": usuario_id, **datos}
-            return dict(self._datos[usuario_id])
+        try:
+            with self._conexion() as conexion, conexion.cursor() as cursor:
+                cursor.execute(
+                    """
+                    UPDATE usuarios
+                    SET nombre = %s, email = %s, rol = %s
+                    WHERE id = %s
+                    RETURNING id, nombre, email, rol
+                    """,
+                    (datos["nombre"], datos["email"], datos["rol"], usuario_id),
+                )
+                return cursor.fetchone()
+        except UniqueViolation as exc:
+            raise EmailDuplicado() from exc
 
     def eliminar(self, usuario_id):
-        with self._lock:
-            return self._datos.pop(usuario_id, None) is not None
-
-    def _validar_email_unico(self, email, excepto_id=None):
-        for u in self._datos.values():
-            if u["email"] == email and u["id"] != excepto_id:
-                raise EmailDuplicado()
+        with self._conexion() as conexion, conexion.cursor() as cursor:
+            cursor.execute(
+                "DELETE FROM usuarios WHERE id = %s RETURNING id", (usuario_id,)
+            )
+            return cursor.fetchone() is not None
 
 
-store = UsuariosEnMemoria()
+def _escapar_like(texto):
+    """Neutraliza los comodines de LIKE para buscar el texto tal cual."""
+    return texto.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
-# Datos de ejemplo para ver la página con contenido desde el primer arranque.
-for _u in [
-    {"nombre": "Ana Beltrán", "email": "ana.beltran@ejemplo.com", "rol": "Administrador"},
-    {"nombre": "Martín Quiroga", "email": "martin.quiroga@ejemplo.com", "rol": "Editor"},
-    {"nombre": "Lucía Ferreyra", "email": "lucia.ferreyra@ejemplo.com", "rol": "Lector"},
-]:
-    store.crear(_u)
+
+def crear_store():
+    for intento in range(1, DB_CONNECT_RETRIES + 1):
+        try:
+            return UsuariosPostgres(DATABASE_URL)
+        except psycopg.OperationalError:
+            if intento == DB_CONNECT_RETRIES:
+                raise
+            app.logger.warning(
+                "PostgreSQL no disponible (intento %s/%s). Reintentando en %ss.",
+                intento,
+                DB_CONNECT_RETRIES,
+                DB_CONNECT_DELAY,
+            )
+            time.sleep(DB_CONNECT_DELAY)
+
+
+store = crear_store()
 
 
 def validar(datos):
@@ -157,6 +236,12 @@ def eliminar_usuario(usuario_id):
     if not store.eliminar(usuario_id):
         return jsonify({"error": "Usuario no encontrado."}), 404
     return "", 204
+
+
+@app.errorhandler(psycopg.OperationalError)
+def error_base_de_datos(exc):
+    app.logger.error("Error de conexión a PostgreSQL: %s", exc)
+    return jsonify({"error": "La base de datos no está disponible."}), 503
 
 
 @app.errorhandler(404)

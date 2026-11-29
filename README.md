@@ -2,14 +2,14 @@
 
 Aplicación de gestión de usuarios, simple a propósito. Es el proyecto con el que repaso lo aprendido en la DiploDevOps: Docker, Kubernetes, AWS, observabilidad, monitoreo e ingeniería de software. Primero se arma la app y después se construye la infraestructura alrededor, versión por versión.
 
-**Versión actual: [`v0.1.0`](#v010--app-base-sin-base-de-datos)**
+**Versión actual: [`v0.3.0`](#v030--docker-compose-y-postgresql)**
 
 ## Versiones
 
 Cada versión corresponde a un tag de Git. Desplegá la que quieras para ver su descripción.
 
-<details open>
-<summary><strong>v0.1.0</strong> · App base sin base de datos · <em>actual</em></summary>
+<details>
+<summary><strong>v0.1.0</strong> · App base sin base de datos</summary>
 
 <br>
 
@@ -28,28 +28,30 @@ Cada versión corresponde a un tag de Git. Desplegá la que quieras para ver su 
 </details>
 
 <details>
-<summary><strong>v0.2.0</strong> · Contenedores con Docker · <em>planificada</em></summary>
+<summary><strong>v0.2.0</strong> · Contenedores con Docker</summary>
 
 <br>
 
 **Objetivo:** empaquetar la aplicación en imágenes.
 
-**Previsto:**
+**Incluye:**
 - Dockerfile del backend, con gunicorn en lugar del servidor de desarrollo.
 - Dockerfile del frontend, con nginx.
 
 </details>
 
-<details>
-<summary><strong>v0.3.0</strong> · Docker Compose y PostgreSQL · <em>planificada</em></summary>
+<details open>
+<summary><strong>v0.3.0</strong> · Docker Compose y PostgreSQL · <em>actual</em></summary>
 
 <br>
 
 **Objetivo:** sumar la base de datos real.
 
-**Previsto:**
-- `docker-compose.yml` con backend, frontend y PostgreSQL.
-- Reemplazo de `UsuariosEnMemoria` por una implementación que use la base.
+**Incluye:**
+- `docker-compose.yml` con nginx, backend, frontend y PostgreSQL.
+- Reverse proxy de nginx hacia el frontend y la API.
+- Persistencia en PostgreSQL sobre el volumen `padron-data`.
+- Tabla `usuarios` creada al arrancar y sembrada solo si está vacía.
 
 </details>
 
@@ -135,9 +137,13 @@ docker compose exec postgres psql -U padron -d padron
 
 Los datos de PostgreSQL quedan en el volumen `padron-data` y sobreviven a `docker compose down`. Para borrarlos: `docker compose down -v`.
 
+La tabla `usuarios` se crea al arrancar y se siembra con tres usuarios solo si está vacía. A partir de ahí, todo el CRUD trabaja contra la base.
+
 ### En local, sin contenedores
 
-Requisitos: Python 3.10 o superior.
+Requisitos: Python 3.10 o superior y un PostgreSQL accesible.
+
+El backend usa la variable `DATABASE_URL`; si no la definís, intenta `postgresql://padron:padron@localhost:5432/padron`. La tabla se crea sola al arrancar.
 
 **1. Backend** (puerto 5000)
 
@@ -174,7 +180,7 @@ Abrir <http://localhost:8080> en el navegador.
 
 ## API
 
-URL base: `http://localhost:5000`
+URL base: `http://localhost:8080` (nginx deriva `/api` al backend)
 
 | Método | Ruta                 | Descripción                                   |
 |--------|----------------------|-----------------------------------------------|
@@ -221,23 +227,23 @@ Los errores devuelven JSON con un mensaje y, cuando corresponde, el detalle por 
 
 ```bash
 # Listar
-curl http://localhost:5000/api/usuarios
+curl http://localhost:8080/api/usuarios
 
 # Buscar por nombre
-curl "http://localhost:5000/api/usuarios?nombre=ana"
+curl "http://localhost:8080/api/usuarios?nombre=ana"
 
 # Crear
-curl -X POST http://localhost:5000/api/usuarios \
+curl -X POST http://localhost:8080/api/usuarios \
   -H "Content-Type: application/json" \
   -d '{"nombre": "Sofía Paz", "email": "sofia.paz@ejemplo.com", "rol": "Editor"}'
 
 # Editar
-curl -X PUT http://localhost:5000/api/usuarios/4 \
+curl -X PUT http://localhost:8080/api/usuarios/4 \
   -H "Content-Type: application/json" \
   -d '{"nombre": "Sofía Paz", "email": "sofia.paz@ejemplo.com", "rol": "Administrador"}'
 
 # Eliminar
-curl -X DELETE http://localhost:5000/api/usuarios/4
+curl -X DELETE http://localhost:8080/api/usuarios/4
 ```
 
 ## Configuración
@@ -249,6 +255,11 @@ El backend lee estas variables de entorno, todas opcionales:
 | `PORT`         | `5000`      | Puerto en el que escucha el backend     |
 | `FLASK_DEBUG`  | `0`         | Poner en `1` para activar el modo debug |
 | `CORS_ORIGINS` | `*`         | Orígenes permitidos, separados por coma |
+| `DATABASE_URL` | `postgresql://padron:padron@localhost:5432/padron` | Conexión a PostgreSQL |
+| `DB_CONNECT_RETRIES` | `10`  | Intentos de conexión al arrancar        |
+| `DB_CONNECT_DELAY`   | `2`   | Segundos entre intentos                 |
+
+Docker Compose define `DATABASE_URL` apuntando al servicio `postgres`, así que dentro de los contenedores no hace falta configurarla.
 
 Docker Compose además lee estas variables desde `.env`:
 
@@ -262,7 +273,9 @@ En el frontend, `API_URL` al inicio de `frontend/app.js` es `/api/usuarios`: ngi
 
 ## Decisiones de diseño
 
-- **Acceso a datos aislado.** Toda la lectura y escritura pasa por la clase `UsuariosEnMemoria`. Al incorporar PostgreSQL alcanza con reemplazarla por una implementación que use la base, sin cambiar las rutas.
+- **Acceso a datos aislado.** Toda la lectura y escritura pasa por la clase `UsuariosPostgres`. Las rutas no saben si los datos están en memoria o en la base.
+- **Persistencia en un volumen.** PostgreSQL guarda sus archivos en `padron-data`; `docker compose down` no borra los datos, solo `docker compose down -v`.
+- **Esquema idempotente.** Al arrancar se ejecuta `CREATE TABLE IF NOT EXISTS` y la semilla se inserta solo si la tabla está vacía, con un advisory lock para que los workers de gunicorn no compitan.
 - **Un único punto de entrada.** nginx publica el puerto 8080 y deriva `/api` al backend y el resto al frontend; así el navegador usa rutas relativas y no hay CORS entre servicios.
 - **Endpoint `/health`.** Pensado para los health checks de Docker y los probes de Kubernetes.
 - **Configuración por variables de entorno.** Permite usar la misma imagen en distintos entornos.
