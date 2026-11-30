@@ -1,0 +1,11 @@
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+
+scrape_configs:
+  - job_name: padron-backend
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["padron-backend:5000"]
+        labels:
+          servicio: padron-backend

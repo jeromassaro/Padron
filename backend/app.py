@@ -12,10 +12,13 @@ import time
 from contextlib import contextmanager
 
 import psycopg
-from flask import Flask, jsonify, request
+from flask import Flask, g, jsonify, request
 from flask_cors import CORS
+from prometheus_client import CONTENT_TYPE_LATEST
 from psycopg.errors import UniqueViolation
 from psycopg.rows import dict_row
+
+from metrics import contar_operacion, observar_peticion, render_metrics
 
 app = Flask(__name__)
 CORS(app, origins=os.getenv("CORS_ORIGINS", "*").split(","))
@@ -129,6 +132,11 @@ class UsuariosPostgres:
             )
             return cursor.fetchone() is not None
 
+    def contar(self):
+        with self._conexion() as conexion, conexion.cursor() as cursor:
+            cursor.execute("SELECT COUNT(*) AS total FROM usuarios")
+            return cursor.fetchone()["total"]
+
 
 def _escapar_like(texto):
     """Neutraliza los comodines de LIKE para buscar el texto tal cual."""
@@ -152,6 +160,25 @@ def crear_store():
 
 
 store = crear_store()
+
+
+@app.before_request
+def iniciar_medicion():
+    g.inicio_peticion = time.perf_counter()
+
+
+@app.after_request
+def registrar_metricas(respuesta):
+    if request.path == "/metrics":
+        return respuesta
+    inicio = getattr(g, "inicio_peticion", None)
+    if inicio is None:
+        return respuesta
+    ruta = request.url_rule.rule if request.url_rule else "unmatched"
+    observar_peticion(
+        request.method, ruta, respuesta.status_code, time.perf_counter() - inicio
+    )
+    return respuesta
 
 
 def validar(datos):
@@ -191,6 +218,13 @@ def health():
     return jsonify({"status": "ok"})
 
 
+@app.get("/metrics")
+def metricas():
+    return app.response_class(
+        render_metrics(store.contar), content_type=CONTENT_TYPE_LATEST
+    )
+
+
 @app.get("/api/usuarios")
 def listar_usuarios():
     nombre = request.args.get("nombre", "").strip()
@@ -214,6 +248,7 @@ def crear_usuario():
         usuario = store.crear(datos)
     except EmailDuplicado:
         return error_email()
+    contar_operacion("crear")
     return jsonify(usuario), 201
 
 
@@ -228,6 +263,7 @@ def actualizar_usuario(usuario_id):
         return error_email()
     if usuario is None:
         return jsonify({"error": "Usuario no encontrado."}), 404
+    contar_operacion("actualizar")
     return jsonify(usuario)
 
 
@@ -235,6 +271,7 @@ def actualizar_usuario(usuario_id):
 def eliminar_usuario(usuario_id):
     if not store.eliminar(usuario_id):
         return jsonify({"error": "Usuario no encontrado."}), 404
+    contar_operacion("eliminar")
     return "", 204
 
 

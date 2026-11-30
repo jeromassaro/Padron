@@ -2,7 +2,7 @@
 
 Aplicación de gestión de usuarios, simple a propósito. Es el proyecto con el que repaso lo aprendido en la DiploDevOps: Docker, Kubernetes, AWS, observabilidad, monitoreo e ingeniería de software. Primero se arma la app y después se construye la infraestructura alrededor, versión por versión.
 
-**Versión actual: [`v0.3.0`](#v030--docker-compose-y-postgresql)**
+**Versión actual: [`v0.4.0`](#v040--observabilidad-y-monitoreo)**
 
 ## Versiones
 
@@ -40,8 +40,8 @@ Cada versión corresponde a un tag de Git. Desplegá la que quieras para ver su 
 
 </details>
 
-<details open>
-<summary><strong>v0.3.0</strong> · Docker Compose y PostgreSQL · <em>actual</em></summary>
+<details>
+<summary><strong>v0.3.0</strong> · Docker Compose y PostgreSQL</summary>
 
 <br>
 
@@ -55,8 +55,23 @@ Cada versión corresponde a un tag de Git. Desplegá la que quieras para ver su 
 
 </details>
 
+<details open>
+<summary><strong>v0.4.0</strong> · Observabilidad y monitoreo · <em>actual</em></summary>
+
+<br>
+
+**Objetivo:** poder ver cómo se comporta la aplicación en funcionamiento.
+
+**Incluye:**
+- Backend instrumentado con `prometheus-client` y endpoint `/metrics`.
+- Prometheus con persistencia en el volumen `prometheus-data`.
+- Grafana con datasource y dashboard provisionados como código.
+- Métricas de altas, bajas y ediciones de usuarios, además de requests y latencia por ruta.
+
+</details>
+
 <details>
-<summary><strong>v0.4.0</strong> · Kubernetes · <em>planificada</em></summary>
+<summary><strong>v0.5.0</strong> · Kubernetes · <em>planificada</em></summary>
 
 <br>
 
@@ -65,20 +80,11 @@ Cada versión corresponde a un tag de Git. Desplegá la que quieras para ver su 
 </details>
 
 <details>
-<summary><strong>v0.5.0</strong> · AWS · <em>planificada</em></summary>
+<summary><strong>v0.6.0</strong> · AWS · <em>planificada</em></summary>
 
 <br>
 
 **Objetivo:** llevar la aplicación a la nube.
-
-</details>
-
-<details>
-<summary><strong>v0.6.0</strong> · Observabilidad y monitoreo · <em>planificada</em></summary>
-
-<br>
-
-**Objetivo:** poder ver cómo se comporta la aplicación en funcionamiento.
 
 </details>
 
@@ -96,6 +102,7 @@ git checkout v0.1.0
 padron/
 ├── backend/
 │   ├── app.py              # API Flask
+│   ├── metrics.py          # Métricas Prometheus
 │   ├── Dockerfile          # Imagen del backend (gunicorn)
 │   └── requirements.txt    # Dependencias de Python
 ├── frontend/
@@ -103,9 +110,16 @@ padron/
 │   ├── styles.css          # Estilos
 │   ├── app.js              # Lógica y llamadas a la API
 │   └── Dockerfile          # Imagen del frontend (nginx)
-├── docker-compose.yml      # Orquestación de los cuatro servicios
+├── monitoring/
+│   ├── prometheus/
+│   │   └── prometheus.yml  # Configuración de scrape
+│   └── grafana/
+│       ├── provisioning/   # Datasource y provider de dashboards
+│       └── dashboards/
+│           └── padron.json # Dashboard provisionado
+├── docker-compose.yml      # Orquestación de los seis servicios
 ├── nginx.conf              # Reverse proxy hacia frontend y backend
-└── .env.example            # Variables de PostgreSQL
+└── .env.example            # Variables de PostgreSQL y Grafana
 ```
 
 ## Cómo correrlo
@@ -127,6 +141,8 @@ Abrir <http://localhost:8080> en el navegador.
 | `padron-frontend` | Sirve los archivos estáticos               | —           |
 | `padron-backend`  | API Flask con gunicorn                     | —           |
 | `postgres`        | Base de datos, persistida en `padron-data` | —           |
+| `prometheus`      | Recolecta métricas del backend             | `9090`      |
+| `grafana`         | Dashboards sobre Prometheus                | `3000`      |
 
 El backend y PostgreSQL solo son accesibles dentro de la red `padron-net`. Para inspeccionarlos:
 
@@ -135,7 +151,7 @@ docker compose exec padron-backend sh
 docker compose exec postgres psql -U padron -d padron
 ```
 
-Los datos de PostgreSQL quedan en el volumen `padron-data` y sobreviven a `docker compose down`. Para borrarlos: `docker compose down -v`.
+Los datos de PostgreSQL quedan en `padron-data`, las series de Prometheus en `prometheus-data` y el estado de Grafana en `grafana-data`. Todos sobreviven a `docker compose down`. Para borrarlos: `docker compose down -v`.
 
 La tabla `usuarios` se crea al arrancar y se siembra con tres usuarios solo si está vacía. A partir de ahí, todo el CRUD trabaja contra la base.
 
@@ -169,6 +185,39 @@ const API_URL = "http://localhost:5000/api/usuarios";
 ```
 
 Abrir <http://localhost:8080> en el navegador.
+
+## Métricas y observabilidad
+
+| Servicio   | URL                   | Credenciales |
+|------------|-----------------------|--------------|
+| Grafana    | <http://localhost:3000> | `GRAFANA_ADMIN_USER` / `GRAFANA_ADMIN_PASSWORD` de `.env` (por defecto `admin` / `admin`) |
+| Prometheus | <http://localhost:9090> | — |
+
+El backend expone `/metrics` dentro de la red interna y Prometheus lo scrapea cada 15 segundos.
+
+### Métricas disponibles
+
+| Métrica | Tipo | Etiquetas | Descripción |
+|---------|------|-----------|-------------|
+| `padron_usuarios_operaciones_total` | counter | `operacion` (`crear`, `actualizar`, `eliminar`) | Operaciones exitosas sobre usuarios |
+| `padron_usuarios_registrados` | gauge | — | Usuarios actuales en PostgreSQL |
+| `padron_http_requests_total` | counter | `metodo`, `ruta`, `estado` | Peticiones HTTP |
+| `padron_http_request_duration_seconds` | histogram | `metodo`, `ruta` | Latencia de las peticiones |
+
+Ejemplos de consultas:
+
+```promql
+# Altas en las últimas 24 horas
+sum(increase(padron_usuarios_operaciones_total{operacion="crear"}[24h]))
+
+# Usuarios registrados ahora
+padron_usuarios_registrados
+
+# Latencia p95 por ruta
+histogram_quantile(0.95, sum by (le, ruta) (rate(padron_http_request_duration_seconds_bucket[5m])))
+```
+
+El dashboard "Padrón" se provisiona desde `monitoring/grafana/dashboards/padron.json`, así que aparece solo al levantar Grafana. Los contadores se agregan entre los workers de gunicorn usando el modo multiproceso de `prometheus_client`.
 
 ## Funcionalidades del frontend
 
@@ -268,6 +317,8 @@ Docker Compose además lee estas variables desde `.env`:
 | `POSTGRES_DB`       | `padron`    | Nombre de la base                   |
 | `POSTGRES_USER`     | `padron`    | Usuario de la base                  |
 | `POSTGRES_PASSWORD` | `padron`    | Contraseña (cambiar fuera de local) |
+| `GRAFANA_ADMIN_USER` | `admin`    | Usuario administrador de Grafana    |
+| `GRAFANA_ADMIN_PASSWORD` | `admin` | Contraseña de Grafana (cambiar fuera de local) |
 
 En el frontend, `API_URL` al inicio de `frontend/app.js` es `/api/usuarios`: nginx deriva esa ruta al backend.
 
@@ -276,6 +327,9 @@ En el frontend, `API_URL` al inicio de `frontend/app.js` es `/api/usuarios`: ngi
 - **Acceso a datos aislado.** Toda la lectura y escritura pasa por la clase `UsuariosPostgres`. Las rutas no saben si los datos están en memoria o en la base.
 - **Persistencia en un volumen.** PostgreSQL guarda sus archivos en `padron-data`; `docker compose down` no borra los datos, solo `docker compose down -v`.
 - **Esquema idempotente.** Al arrancar se ejecuta `CREATE TABLE IF NOT EXISTS` y la semilla se inserta solo si la tabla está vacía, con un advisory lock para que los workers de gunicorn no compitan.
+- **Métricas con multiproceso.** Los workers de gunicorn escriben en `PROMETHEUS_MULTIPROC_DIR` y `/metrics` agrega los valores con `MultiProcessCollector`, así los contadores no dependen de qué worker responda.
+- **Dashboards como código.** El datasource y el dashboard de Grafana se provisionan desde `monitoring/grafana/`, por lo que se recrean solos aunque se borre el volumen.
+- **Persistencia de observabilidad.** Prometheus guarda 15 días de series en `prometheus-data` y Grafana su estado en `grafana-data`.
 - **Un único punto de entrada.** nginx publica el puerto 8080 y deriva `/api` al backend y el resto al frontend; así el navegador usa rutas relativas y no hay CORS entre servicios.
 - **Endpoint `/health`.** Pensado para los health checks de Docker y los probes de Kubernetes.
 - **Configuración por variables de entorno.** Permite usar la misma imagen en distintos entornos.
