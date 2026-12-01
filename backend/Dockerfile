@@ -12,11 +12,7 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-COPY app.py metrics.py .
-
-# La app no necesita privilegios: corre con un usuario sin shell.
-RUN useradd --create-home --uid 1000 appuser
-USER appuser
+COPY app.py api.py store.py metrics.py .
 
 EXPOSE 5000
 
