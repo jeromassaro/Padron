@@ -2,7 +2,7 @@
 
 Aplicación de gestión de usuarios, simple a propósito. Es el proyecto con el que repaso lo aprendido en la DiploDevOps: Docker, Kubernetes, AWS, observabilidad, monitoreo e ingeniería de software. Primero se arma la app y después se construye la infraestructura alrededor, versión por versión.
 
-**Versión actual: [`v0.4.0`](#v040--observabilidad-y-monitoreo)**
+**Versión actual: [`v0.5.0`](#v050--tests-y-cicd)**
 
 ## Versiones
 
@@ -55,8 +55,8 @@ Cada versión corresponde a un tag de Git. Desplegá la que quieras para ver su 
 
 </details>
 
-<details open>
-<summary><strong>v0.4.0</strong> · Observabilidad y monitoreo · <em>actual</em></summary>
+<details>
+<summary><strong>v0.4.0</strong> · Observabilidad y monitoreo</summary>
 
 <br>
 
@@ -70,8 +70,23 @@ Cada versión corresponde a un tag de Git. Desplegá la que quieras para ver su 
 
 </details>
 
+<details open>
+<summary><strong>v0.5.0</strong> · Tests y CI/CD · <em>actual</em></summary>
+
+<br>
+
+**Objetivo:** automatizar la calidad y la entrega de cada cambio.
+
+**Incluye:**
+- Tests unitarios de la API con un store en memoria, sin necesidad de PostgreSQL.
+- Separación de `app.py` (arranque), `api.py` (rutas) y `store.py` (acceso a datos).
+- Workflow de GitHub Actions con tests, validación de Docker Compose y build de las dos imágenes.
+- Publicación de imágenes en GHCR y creación automática de tags y releases.
+
+</details>
+
 <details>
-<summary><strong>v0.5.0</strong> · Kubernetes · <em>planificada</em></summary>
+<summary><strong>v0.6.0</strong> · Kubernetes · <em>planificada</em></summary>
 
 <br>
 
@@ -80,7 +95,7 @@ Cada versión corresponde a un tag de Git. Desplegá la que quieras para ver su 
 </details>
 
 <details>
-<summary><strong>v0.6.0</strong> · AWS · <em>planificada</em></summary>
+<summary><strong>v0.7.0</strong> · AWS · <em>planificada</em></summary>
 
 <br>
 
@@ -101,10 +116,15 @@ git checkout v0.1.0
 ```
 padron/
 ├── backend/
-│   ├── app.py              # API Flask
+│   ├── app.py              # Punto de entrada para gunicorn
+│   ├── api.py              # Fábrica de la app y rutas
+│   ├── store.py            # Acceso a PostgreSQL
 │   ├── metrics.py          # Métricas Prometheus
+│   ├── tests/              # Tests unitarios con store en memoria
 │   ├── Dockerfile          # Imagen del backend (gunicorn)
-│   └── requirements.txt    # Dependencias de Python
+│   ├── requirements.txt     # Dependencias de producción
+│   ├── requirements-dev.txt # Dependencias de test
+│   └── pytest.ini          # Configuración de pytest
 ├── frontend/
 │   ├── index.html          # Página y diálogos
 │   ├── styles.css          # Estilos
@@ -117,8 +137,14 @@ padron/
 │       ├── provisioning/   # Datasource y provider de dashboards
 │       └── dashboards/
 │           └── padron.json # Dashboard provisionado
+├── .github/
+│   ├── workflows/
+│   │   └── ci.yml          # Tests, build, tags y releases
+│   └── scripts/
+│       └── next-version.sh # Cálculo del próximo tag
 ├── docker-compose.yml      # Orquestación de los seis servicios
 ├── nginx.conf              # Reverse proxy hacia frontend y backend
+├── VERSION                 # Versión inicial para el primer tag
 └── .env.example            # Variables de PostgreSQL y Grafana
 ```
 
@@ -185,6 +211,47 @@ const API_URL = "http://localhost:5000/api/usuarios";
 ```
 
 Abrir <http://localhost:8080> en el navegador.
+
+## Tests
+
+Los tests unitarios usan el cliente de Flask y un store en memoria, así que no necesitan PostgreSQL ni Docker.
+
+```bash
+cd backend
+python -m venv .venv
+source .venv/bin/activate      # En Windows: .venv\Scripts\activate
+pip install -r requirements-dev.txt
+pytest
+```
+
+Cubren validación, CRUD, búsqueda, errores 400/404/409/503, `/health` y `/metrics`. El store falso implementa el mismo contrato que `UsuariosPostgres`, así que la API se prueba sin abrir conexiones a la base.
+
+## CI/CD
+
+El workflow `.github/workflows/ci.yml` se ejecuta en cada push a `main`, en pull requests y manualmente desde la pestaña **Actions**. Hace:
+
+1. Ejecuta los tests con `pytest`.
+2. Valida la configuración con `docker compose config`.
+3. Construye las imágenes de backend y frontend.
+4. En `main` y en tags, publica las imágenes en GHCR con los tags `vX.Y.Z`, `sha-<commit>` y `latest`.
+5. Crea el tag de Git y el release en GitHub cuando los tests y el build pasan.
+
+El tag se calcula con `.github/scripts/next-version.sh`:
+
+- Si no hay tags, usa `VERSION` para el primer release.
+- Si el commit ya tiene un tag, lo reutiliza.
+- Si no, incrementa según el input de `workflow_dispatch` o el mensaje del commit: `BREAKING CHANGE` o `!` suma major, `feat` suma minor y el resto suma patch.
+
+El primer push a `main` va a crear `v0.5.0`, que es el valor de `VERSION`.
+
+Las imágenes quedan en:
+
+```text
+ghcr.io/<usuario>/<repo>-backend:<tag>
+ghcr.io/<usuario>/<repo>-frontend:<tag>
+```
+
+En pull requests solo se construyen las imágenes: no se publican ni se crean tags.
 
 ## Métricas y observabilidad
 
@@ -325,6 +392,8 @@ En el frontend, `API_URL` al inicio de `frontend/app.js` es `/api/usuarios`: ngi
 ## Decisiones de diseño
 
 - **Acceso a datos aislado.** Toda la lectura y escritura pasa por la clase `UsuariosPostgres`. Las rutas no saben si los datos están en memoria o en la base.
+- **API testeable.** `crear_app(store)` recibe el store por inyección, así los tests usan un store en memoria y no necesitan PostgreSQL.
+- **Entrega automatizada.** GitHub Actions corre tests y build en cada cambio, publica imágenes y etiqueta los releases.
 - **Persistencia en un volumen.** PostgreSQL guarda sus archivos en `padron-data`; `docker compose down` no borra los datos, solo `docker compose down -v`.
 - **Esquema idempotente.** Al arrancar se ejecuta `CREATE TABLE IF NOT EXISTS` y la semilla se inserta solo si la tabla está vacía, con un advisory lock para que los workers de gunicorn no compitan.
 - **Métricas con multiproceso.** Los workers de gunicorn escriben en `PROMETHEUS_MULTIPROC_DIR` y `/metrics` agrega los valores con `MultiProcessCollector`, así los contadores no dependen de qué worker responda.
@@ -337,11 +406,11 @@ En el frontend, `API_URL` al inicio de `frontend/app.js` es `/api/usuarios`: ngi
 
 ## Cómo se versiona
 
-Se usa [versionado semántico](https://semver.org/lang/es/) y cada etapa cierra con un tag anotado:
+Se usa [versionado semántico](https://semver.org/lang/es/) y cada etapa cierra con un tag anotado. El workflow lo crea automáticamente después de que pasan los tests y el build; también se puede crear a mano:
 
 ```bash
 git tag -a v0.1.0 -m "App base sin base de datos"
 git push origin v0.1.0
 ```
 
-Al terminar una etapa: actualizar la sección **Versiones** de este README (marcar la nueva como actual) y crear el tag.
+Al terminar una etapa: actualizar la sección **Versiones** de este README (marcar la nueva como actual). Si se quiere forzar un incremento distinto al que deduce el mensaje del commit, ejecutar el workflow con `workflow_dispatch` y elegir `patch`, `minor` o `major`.
